@@ -16,6 +16,9 @@ import { compressAll, formatChatSummary, formatConsoleLines } from './compress-a
 import { FilesUploader } from './files/uploader'
 import { DatabaseBackend, FileStore, MemoryBackend } from './files/store'
 import { FilesTransformResult, transformToFiles } from './files/transform'
+import { normalizeImageFormats } from './formats'
+import { AutoCompressor } from './auto-compress'
+import { conversationIdFromOptions, currentConversationId, requestContext } from './request-context'
 
 // 供测试/排查复用
 export { describeImages, estimateBody, formatBytes, summarize } from './measure'
@@ -23,7 +26,24 @@ export { isPrivateUrl, offloadImages } from './offload'
 export { FilesUploadError, FilesUploader } from './files/uploader'
 export { DatabaseBackend, FileStore, MemoryBackend } from './files/store'
 export { transformToFiles } from './files/transform'
+export {
+  clearFormatCache,
+  formatCacheStats,
+  normalizeImageFormats,
+  normalizeSubtype,
+} from './formats'
 export { compressAll, formatChatSummary, formatConsoleLines, summarizeCompress } from './compress-all'
+export {
+  AUTO_COMPRESS_COOLDOWN_MS,
+  AUTO_COMPRESS_RATIO,
+  AutoCompressor,
+  autoCompressThresholdBytes,
+} from './auto-compress'
+export {
+  conversationIdFromBody,
+  conversationIdFromOptions,
+  currentConversationId,
+} from './request-context'
 
 export const name = 'chatluna-request-meter'
 
@@ -40,6 +60,7 @@ export interface Config {
   errorMiB: number
   abortMiB: number
   abortEnabled: boolean
+  autoCompress: boolean
   logEveryRequest: boolean
   onlyChat: boolean
   breakdownTop: number
@@ -57,6 +78,12 @@ export interface Config {
   filesPlatforms: string[]
   filesAccountScoped: boolean
   filesUploadConcurrency: number
+  imageFormatMode: 'off' | 'safe' | 'custom'
+  imageFormatAllow: string[]
+  imageFormatQuality: number
+  imageFormatMaxMb: number
+  imageFormatUnsupported: 'keep' | 'placeholder'
+  imageFormatRoles: string[]
   compressShowResults: boolean
   compressLogEnabled: boolean
   compressLogDir: string
@@ -82,10 +109,13 @@ export const Config = Schema.intersect([
       .min(1)
       .max(1024)
       .default(45)
-      .description('超过该体积（MiB）时拦截请求的阈值，仅在“启用拦截”时生效。'),
+      .description('拦截阈值；仅在“启用拦截”时生效。自动压缩按它的 80% 触发。'),
     abortEnabled: Schema.boolean()
       .default(false)
-      .description('是否在超过 abortMiB 时直接拦截请求，避免重试 18 次把同样的超大请求反复发出去。默认关闭，只记录。'),
+      .description('超过 abortMiB 时直接拦截，避免反复重试；默认只记录。'),
+    autoCompress: Schema.boolean()
+      .default(false)
+      .description('请求体达到 abortMiB 的 80% 时，自动压缩当前会话（本次响应后执行）。'),
     cooldownSeconds: Schema.number()
       .min(0)
       .max(600)
@@ -96,7 +126,7 @@ export const Config = Schema.intersect([
   Schema.object({
     onlyChat: Schema.boolean()
       .default(true)
-      .description('只观测 chat/completions 与 responses 请求，忽略 embeddings/rerank。'),
+      .description('只处理 chat/completions 与 responses，忽略其它请求。'),
     logEveryRequest: Schema.boolean()
       .default(false)
       .description('每次请求都打 debug 日志（排查时打开）。'),
@@ -114,7 +144,7 @@ export const Config = Schema.intersect([
       Schema.const('files').description('Files API：把 base64 图片上传到 DeepSeek，请求体里只留 file_id。'),
     ])
       .default('inline')
-      .description('图片发送模式。offload 需要 chatluna_storage 的公网地址；files 只支持 DeepSeek。'),
+      .description('图片发送模式：inline 内联 / offload 转存 / files 走 Files API。'),
   }).description('图片发送模式'),
 
   Schema.union([
@@ -137,10 +167,10 @@ export const Config = Schema.intersect([
         .description('转存文件的临时有效期（小时）。需覆盖会话保留期，否则历史里的 URL 会失效。'),
       offloadPlatforms: Schema.array(Schema.string())
         .default(['deepseek'])
-        .description('允许使用 URL 模式的模型关键字（按 model 名匹配，如 deepseek / qwen）。留空表示全部。'),
+        .description('允许 URL 模式的模型关键字（按 model 名匹配），留空 = 全部。'),
       offloadAllowLoopback: Schema.boolean()
         .default(false)
-        .description('允许存储返回 127.0.0.1/内网地址（仅本地测试用；正式环境供应商抓不到）。'),
+        .description('允许本机/内网地址（仅本地测试；正式环境供应商抓不到）。'),
     }).description('offload：转存为公网 URL'),
 
     Schema.object({
@@ -180,6 +210,38 @@ export const Config = Schema.intersect([
   ]),
 
   Schema.object({
+    imageFormatMode: Schema.union([
+      Schema.const('off').description('关闭：不改动任何图片格式（默认，行为不变）。'),
+      Schema.const('safe').description('安全集：只放行 JPEG / PNG / WebP，其它格式转成 JPEG。'),
+      Schema.const('custom').description('自定义：按下面的「允许格式」列表放行。'),
+    ])
+      .default('off')
+      .description('发送前把模型不接受的格式转成 JPEG，避免整条请求 400；独立于「启用观测」。'),
+    imageFormatAllow: Schema.array(Schema.string())
+      .default(['jpeg', 'png', 'webp'])
+      .description('自定义模式的允许格式（子类型，如 jpeg / png / webp）; gif请实测后加入。'),
+    imageFormatQuality: Schema.number()
+      .min(40)
+      .max(100)
+      .default(85)
+      .description('转成 JPEG 时的质量。'),
+    imageFormatMaxMb: Schema.number()
+      .min(1)
+      .max(64)
+      .default(16)
+      .description('单张图片超过该体积就跳过转码（原样保留），避免解码大图占满内存。'),
+    imageFormatUnsupported: Schema.union([
+      Schema.const('keep').description('原样保留：格式不对但至少内容还在（默认）。'),
+      Schema.const('placeholder').description('换成文字占位：明确告诉模型这里原本有一张图。'),
+    ])
+      .default('keep')
+      .description('处理失败时（没装 jimp / 解码失败 / 超过体积上限）怎么处理。'),
+    imageFormatRoles: Schema.array(Schema.string())
+      .default([])
+      .description('只处理这些角色的图片；留空 = 所有角色。'),
+  }).description('图片格式兼容'),
+
+  Schema.object({
     compressShowResults: Schema.boolean()
       .default(false)
       .description('执行结束时是否在控制台逐条打印每个会话的压缩结果（关闭时只打印合计与耗时）。'),
@@ -193,7 +255,7 @@ export const Config = Schema.intersect([
       compressLogEnabled: Schema.const(true).required(),
       compressLogDir: Schema.string()
         .default('data/chatluna')
-        .description('压缩日志目录，支持相对路径（相对 Koishi 工作目录）与绝对路径；目录不存在时自动创建。'),
+        .description('压缩日志目录（相对 Koishi 工作目录），不存在时自动创建。'),
     }).description('压缩日志输出'),
 
     Schema.object({}),
@@ -202,6 +264,7 @@ export const Config = Schema.intersect([
 
 const CHAT_URL = /chat\/completions|responses/i
 const PATCH_KEY = Symbol.for('chatluna.request-meter.patched')
+const MODEL_CONTEXT_PATCH_KEY = Symbol.for('chatluna.request-meter.model-context')
 const FILES_MAX_BYTES = 64 * 1024 * 1024
 
 interface MeterState {
@@ -214,6 +277,8 @@ interface MeterState {
   warnedNoStorage: boolean
   warnedPrivateUrl: boolean
   warnedNoFiles: boolean
+  warnedNoAutoConversation: boolean
+  autoCompressor: AutoCompressor | null
   last: BodyEstimate | null
   lastAt: number
   lastModel?: string
@@ -235,6 +300,8 @@ const state: MeterState = {
   warnedNoStorage: false,
   warnedPrivateUrl: false,
   warnedNoFiles: false,
+  warnedNoAutoConversation: false,
+  autoCompressor: null,
   last: null,
   lastAt: 0,
   requests: 0,
@@ -265,6 +332,37 @@ function shouldMeasure(url: string): boolean {
   if (!state.config?.enabled) return false
   if (!state.config.onlyChat) return true
   return CHAT_URL.test(String(url ?? ''))
+}
+
+/** 是否是对话类请求（格式兼容层用；不受「启用观测」开关影响） */
+function wantsChat(url: string): boolean {
+  return CHAT_URL.test(String(url ?? ''))
+}
+
+function formatAllowOf(config: Config): string[] {
+  return config.imageFormatMode === 'custom' ? config.imageFormatAllow : ['jpeg', 'png', 'webp']
+}
+
+async function runFormatMode(data: any, config: Config): Promise<void> {
+  const result = await normalizeImageFormats(data, {
+    allow: formatAllowOf(config),
+    quality: config.imageFormatQuality,
+    maxBytes: Math.max(1, config.imageFormatMaxMb) * 1024 * 1024,
+    unsupported: config.imageFormatUnsupported,
+    roles: config.imageFormatRoles,
+    logger: state.logger,
+  })
+  if (result.converted === 0 && result.placeholder === 0) return
+  const delta =
+    result.savedBytes >= 0
+      ? `请求体减少 ${formatBytes(result.savedBytes)}`
+      : `请求体增加 ${formatBytes(-result.savedBytes)}`
+  state.logger.info(
+    `[request-meter] 格式兼容：转换 ${result.converted} 张为 JPEG` +
+      (result.placeholder > 0 ? `，${result.placeholder} 张改为文字占位` : '') +
+      (result.kept > 0 ? `，${result.kept} 张按配置保留` : '') +
+      `，${delta}`,
+  )
 }
 
 function cooldownPass(lastAt: number, lastBytes: number, bytes: number, seconds: number): boolean {
@@ -602,10 +700,96 @@ export function registerCompressAllCommand(ctx: Context, logger: any, config: Co
   })
 }
 
+/**
+ * 在 ChatLunaChatModel 的模型调用外层套 ALS，让 post 能拿到当前会话 ID。
+ * 只在启用自动压缩时安装；失败时回退到请求体的 prompt_cache_key。
+ */
+function installModelContextProbe(logger: any): boolean {
+  try {
+    const { ChatLunaChatModel } = require('koishi-plugin-chatluna/llm-core/platform/model')
+    const proto = ChatLunaChatModel?.prototype
+    if (!proto || typeof proto._generateWithRetry !== 'function') {
+      logger.warn(
+        '[request-meter] 未找到 ChatLunaChatModel._generateWithRetry，' +
+          '自动压缩将仅依赖请求体中的 prompt_cache_key',
+      )
+      return false
+    }
+    if (proto[MODEL_CONTEXT_PATCH_KEY]) return true
+
+    const original = proto._generateWithRetry
+    proto._generateWithRetry = function patchedGenerateWithRetry(
+      this: any,
+      messages: any,
+      options: any,
+      ...rest: any[]
+    ) {
+      const conversationId = conversationIdFromOptions(options)
+      if (!conversationId) return original.call(this, messages, options, ...rest)
+      return requestContext.run({ conversationId }, () =>
+        original.call(this, messages, options, ...rest),
+      )
+    }
+    proto[MODEL_CONTEXT_PATCH_KEY] = original
+    logger.info('[request-meter] 已挂载请求级会话上下文（自动压缩用）')
+    return true
+  } catch (error) {
+    logger.warn(
+      '[request-meter] 挂载请求级会话上下文失败，自动压缩将仅依赖 prompt_cache_key：',
+      error,
+    )
+    return false
+  }
+}
+
+function createAutoCompressor(ctx: Context, config: Config, logger: any): AutoCompressor {
+  const chatluna = (ctx as any).chatluna
+  const conversationApi = chatluna?.conversation
+  const runtime = chatluna?.conversationRuntime
+
+  return new AutoCompressor(
+    {
+      logger,
+      getConversation: async (id) => {
+        if (typeof conversationApi?.getConversation !== 'function') return null
+        return conversationApi.getConversation(id)
+      },
+      isLocked: async (conversation) => {
+        if (!conversation.bindingKey) return false
+        try {
+          if (typeof conversationApi?.getManagedConstraintByBindingKey !== 'function') {
+            return false
+          }
+          const constraint = await conversationApi.getManagedConstraintByBindingKey(
+            conversation.bindingKey,
+          )
+          return constraint?.lockConversation === true
+        } catch {
+          return false
+        }
+      },
+      compress: async (conversation) => {
+        if (typeof runtime?.compressConversation !== 'function') {
+          throw new Error('当前 ChatLuna 版本缺少 conversationRuntime.compressConversation')
+        }
+        return runtime.compressConversation(conversation, true)
+      },
+    },
+    { abortMiB: config.abortMiB },
+  )
+}
+
 export function apply(ctx: Context, config: Config) {
   const logger = ctx.logger('request-meter')
   state.config = config
   state.logger = logger
+  state.warnedNoAutoConversation = false
+
+  const autoCompressor = config.autoCompress === true
+    ? createAutoCompressor(ctx, config, logger)
+    : null
+  state.autoCompressor = autoCompressor
+  if (autoCompressor) installModelContextProbe(logger)
 
   // 默认先给内存映射，数据库可用时再覆盖
   if (!state.filesStore) {
@@ -652,9 +836,19 @@ export function apply(ctx: Context, config: Config) {
     proto.post = function patchedPost(this: any, url: string, data: any, params?: any) {
       return (async () => {
         let filesRun: FilesRun | null = null
+        const current = state.config
 
-        if (shouldMeasure(url)) {
-          const current = state.config!
+        // 格式兼容层：独立于「启用观测」，只处理对话请求；必须在 files/offload 之前，
+        // 否则上传出去的就是原始的不兼容格式。
+        if (current && current.imageFormatMode !== 'off' && wantsChat(url)) {
+          try {
+            await runFormatMode(data, current)
+          } catch (error) {
+            state.logger.warn('[request-meter] 图片格式兼容处理失败，已跳过：', error)
+          }
+        }
+
+        if (current && shouldMeasure(url)) {
           if (current.imageMode === 'files') {
             try {
               filesRun = await runFilesMode(this, data, current)
@@ -667,6 +861,17 @@ export function apply(ctx: Context, config: Config) {
 
           try {
             const estimate = estimateBody(data)
+            if (wantsChat(url) && current.autoCompress && state.autoCompressor) {
+              const conversationId = currentConversationId(data)
+              if (conversationId) {
+                state.autoCompressor.maybeTrigger(conversationId, estimate.bytes)
+              } else if (!state.warnedNoAutoConversation) {
+                state.warnedNoAutoConversation = true
+                state.logger.warn(
+                  '[request-meter] 自动压缩已启用，但无法识别当前会话 ID，已跳过本次触发',
+                )
+              }
+            }
             report(url, data, estimate)
           } catch (error) {
             if (error && (error as any).name === 'ChatLunaError') throw error
@@ -688,6 +893,10 @@ export function apply(ctx: Context, config: Config) {
   }
 
   ctx.on('dispose', () => {
-    if (state.config === config) state.config = null
+    if (state.config === config) {
+      state.config = null
+      if (state.autoCompressor === autoCompressor) state.autoCompressor = null
+    }
+    autoCompressor?.dispose()
   })
 }

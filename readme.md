@@ -1,6 +1,6 @@
 # koishi-plugin-chatluna-request-meter
 
-观测 ChatLuna 每次模型请求的**请求体字节数**，在接近供应商上限时告警，实现了适配器不再以base64内联图片发送请求，支持改为公网链接或Files API方式上传图片
+观测 ChatLuna 每次模型请求的**请求体字节数**，在接近供应商上限时告警，实现了适配器不再以base64内联图片发送请求，支持改为公网链接或Files API方式上传图片；可选在请求体达到 `abortMiB` 的 80% 时自动压缩当前会话（默认关）。
 
 ## 为什么需要它
 
@@ -26,12 +26,43 @@ yarn add koishi-plugin-chatluna-request-meter
 | `enabled` | `true` | 总开关 |
 | `warnMiB` | `24` | warning 阈值（上限的 50%） |
 | `errorMiB` | `38` | error 阈值（上限的 80%） |
-| `abortMiB` | `45` | 拦截阈值（仅在 `abortEnabled` 时生效） |
+| `abortMiB` | `45` | 拦截阈值（仅在 `abortEnabled` 时生效）；自动压缩按它的 80% 触发 |
 | `abortEnabled` | `false` | 超限直接拦截，避免重试风暴 |
+| `autoCompress` | `false` | 请求体达到 `abortMiB` 的 80% 时自动压缩当前会话（本次响应后执行） |
 | `logEveryRequest` | `false` | 每次请求打 debug 日志 |
 | `onlyChat` | `true` | 只观测 chat/completions 与 responses |
 | `breakdownTop` | `3` | 日志里列出最大的前 N 张图片 |
 | `cooldownSeconds` | `30` | 同级别告警去重冷却 |
+
+## 图片格式兼容
+
+不同供应商接受的图片格式并不一致——实测 DeepSeek 收到 GIF 会整条请求
+`400 The image or video format is not supported`，一张动图就能让整个会话失败。
+这个功能在**请求出站前**把不被允许的格式统一转成 JPEG，覆盖所有插件产生的图片。
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `imageFormatMode` | `off` | `off` 关闭 / `safe` 放行 JPEG·PNG·WebP / `custom` 按 `imageFormatAllow` |
+| `imageFormatAllow` | `['jpeg','png','webp']` | `custom` 模式的允许列表（子类型即可） |
+| `imageFormatQuality` | `85` | 转 JPEG 的质量 |
+| `imageFormatMaxMb` | `16` | 单张超过该体积就不转（原样保留） |
+| `imageFormatUnsupported` | `keep` | 转不动时 `keep` 原样保留 / `placeholder` 换成文字占位 |
+| `imageFormatRoles` | `[]` | 只处理这些角色；留空 = 全部 |
+
+要点：
+
+- **独立于 `enabled`**：关掉体积观测，格式兼容仍会生效（它有自己的 `imageFormatMode` 开关）。
+- 只处理 **data URL**；http(s) 外链不下载、不转换。
+- 需要 `jimp` 才能转码（已列为可选依赖）。没装时只能放行/保留，不会报错。
+- **GIF 建议查证对应平台后加入列表**：除了部分供应商直接拒收，有些提供商会将传入的GIF只处理首帧。默认配置会把 GIF 转成 JPEG 首帧。
+- 转码结果按内容 hash 缓存（32 条 / 64MB / 10 分钟），历史里重复出现的图不会反复解码。
+
+```yaml
+imageFormatMode: safe
+imageFormatQuality: 85
+imageFormatMaxMb: 16
+imageFormatUnsupported: keep
+```
 
 ## 日志示例
 
@@ -116,6 +147,35 @@ filesUploadConcurrency: 4
   插件会记录警告并跳过统计，不影响正常对话。
 - 外链模式下 body 很小是预期行为，不代表服务端不会因为下载图片而变慢或失败。
 
+## 自动压缩（请求体达到 80%）
+
+`autoCompress` 默认关闭。开启后，当任意 chat 请求的估算体积达到 `abortMiB` 的 **80%** 时：
+
+1. 立即在控制台打印一条 **warn**（包含当前体积、触发线与会话 ID）；
+2. 在**本次响应结束后**排队调用
+   `ctx.chatluna.conversationRuntime.compressConversation(conversation, true)`，
+   与 `chatluna.compress` 一样强制压缩当前会话；
+3. 同一会话 5 分钟内最多触发一次；压缩自身产生的模型请求不会再次触发；
+4. 会话已锁定、记录不存在或压缩失败时只记录日志并跳过，不影响正常对话。
+
+> 为什么不在发送前立刻压：当前聊天请求持有会话 + 平台锁，压缩也要拿同一把锁，
+> 在 `ModelRequester.post` 里同步压缩会死锁。排到响应结束后执行，压缩结果从**下一轮请求**
+> 开始生效；当前这一轮仍可能因为过大而失败（可配合 `abortEnabled` 避免无意义重试）。
+
+配置示例：
+
+```yaml
+abortMiB: 45          # 触发线 = 45 × 80% = 36MiB
+autoCompress: true
+```
+
+日志示例：
+
+```text
+[request-meter] 请求体 36.20MiB 达到自动压缩线 36.00MiB（abortMiB 45 的 80%），将在本次响应结束后压缩会话 7d2b4ad6。
+[request-meter] 自动压缩完成：深夜猫咪问候 (7d2b4ad6) 12,000 -> 3,400 tokens（-8,600，71.67%）
+```
+
 ## 指令：`chatluna.compressall`
 
 强制压缩所有 ChatLuna 会话（跳过 token 阈值），需要 **Koishi 权限 3 级及以上**。
@@ -150,6 +210,30 @@ chatluna.compressall [instruction:text] [-a|--all]
 > 同一时间只允许一个批量压缩任务运行。
 
 ## 更新日志
+
+### 1.3.0
+
+**新增：图片格式兼容层**
+
+- 发送前把模型不接受的图片格式统一转成 JPEG（`imageFormatMode`，默认 `off`，独立于 `enabled`）。
+  起因是实测 DeepSeek 收到 GIF 会整条请求 `400 The image or video format is not supported`——
+  一张图就能让整个会话持续失败，而历史里的图会随每次请求重发。
+- 新增 `src/formats.ts`：只处理 data URL，按允许集判断，转不动时默认**原样保留**
+  （`imageFormatUnsupported: keep`），也可选文字占位；转码结果按内容 hash 缓存（32 条 / 64MB / 10 分钟）。
+- 在挂载点里**先于** `files` / `offload` 执行：转换后的字节才会被上传，避免把不兼容格式传出去。
+- `jimp` 列为**可选依赖**，懒加载；没装时退化为放行/保留，不影响其它功能。
+- 新增测试 `test/image-format.test.cjs`（允许集 / GIF·BMP 转码 / 体积上限 / keep·placeholder /
+  角色过滤 / 外链跳过 / 缓存 / 字符串形式的 image_url）。
+
+**新增：请求体达到 80% 自动压缩当前会话**
+
+- 新增 `autoCompress`（默认 `false`）：chat 请求体估算达到 `abortMiB` 的 80% 时，
+  在本次响应结束后后台调用 `conversationRuntime.compressConversation(conversation, true)`，
+  等价于对当前会话执行 `chatluna.compress`。
+- 触发时打印一条 warn；同一会话 5 分钟冷却，且压缩自身请求不会递归触发。
+- 通过 `ChatLunaChatModel._generateWithRetry` 的 AsyncLocalStorage 上下文识别会话，
+  请求体里的 `prompt_cache_key` 作为回退；识别不到会话时只告警一次、不猜测。
+- 新增测试 `test/auto-compress.test.cjs`，并扩展 `test/meter.test.cjs` 覆盖触发、冷却、默认关闭与缺少会话 ID。
 
 ### 1.2.0
 

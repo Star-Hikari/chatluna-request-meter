@@ -7,9 +7,10 @@ require('koishi-plugin-chatluna')
 const { ModelRequester } = require('koishi-plugin-chatluna/llm-core/platform/api')
 const { ChatLunaErrorCode } = require('koishi-plugin-chatluna/utils/error')
 
-function makeCtx(logs, storage) {
+function makeCtx(logs, storage, chatluna) {
   const push = (level) => (...args) => logs.push([level, args.map(String).join(' ')])
   return {
+    chatluna,
     logger: () => ({ debug: push('debug'), info: push('info'), warn: push('warn'), error: push('error') }),
     on: () => {},
     inject: (names, callback) => {
@@ -17,6 +18,8 @@ function makeCtx(logs, storage) {
     },
   }
 }
+
+const wait = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function makeRequester(calls, uploads) {
   const req = Object.create(ModelRequester.prototype)
@@ -147,6 +150,110 @@ const MiB = 1024 * 1024
   await filesReq.post('chat/completions', bodyWith(1, 100 * 1024), {})
   assert.strictEqual(uploads.length, 1, '第二轮应复用映射，不重复上传')
   console.log('case6 files -> file_id + reuse OK')
+
+  // 7) autoCompress：超过 abortMiB 的 80% 后 warn，并在本次响应后排程压缩
+  logs.length = 0
+  calls.length = 0
+  const compressCalls = []
+  const autoConversation = {
+    id: 'conv-auto',
+    title: '自动压缩会话',
+    bindingKey: 'binding-auto',
+    status: 'active',
+  }
+  const autoChatluna = {
+    conversation: {
+      getConversation: async (id) => (id === autoConversation.id ? autoConversation : null),
+      getManagedConstraintByBindingKey: async () => ({ lockConversation: false }),
+    },
+    conversationRuntime: {
+      compressConversation: async (conversation, force) => {
+        compressCalls.push({ conversation, force })
+        return { compressed: true, inputTokens: 1000, outputTokens: 200, reducedTokens: 800, reducedPercent: 80 }
+      },
+    },
+  }
+  apply(makeCtx(logs, undefined, autoChatluna), {
+    enabled: true, warnMiB: 1024, errorMiB: 1024, abortMiB: 1,
+    abortEnabled: false, autoCompress: true, logEveryRequest: false, onlyChat: true,
+    breakdownTop: 3, cooldownSeconds: 0, imageMode: 'inline', imageFormatMode: 'off',
+  })
+  const autoBody = bodyWith(1, 1 * MiB)
+  autoBody.prompt_cache_key = autoConversation.id
+  await req.post('chat/completions', autoBody, {})
+  await wait()
+  assert.strictEqual(calls.length, 1, '原请求仍应发出')
+  assert.strictEqual(compressCalls.length, 1, '应触发一次自动压缩')
+  assert.strictEqual(compressCalls[0].conversation.id, autoConversation.id)
+  assert.strictEqual(compressCalls[0].force, true, '应与 chatluna.compress 一样强制压缩')
+  assert.ok(
+    logs.some(([level, text]) => level === 'warn' && text.includes('自动压缩线')),
+    '应打印自动压缩 warn',
+  )
+  assert.ok(
+    logs.some(([level, text]) => level === 'info' && text.includes('自动压缩完成')),
+    '压缩完成应有 info',
+  )
+  console.log('case7 autoCompress -> warn + background compress OK')
+
+  // 冷却期内同一会话不再重复压缩
+  logs.length = 0
+  await req.post('chat/completions', autoBody, {})
+  await wait()
+  assert.strictEqual(compressCalls.length, 1, '冷却期内不应再次压缩')
+  console.log('case8 autoCompress cooldown OK')
+
+  // 默认关闭：同样体积不压缩
+  logs.length = 0
+  calls.length = 0
+  const offCalls = []
+  const offChatluna = {
+    conversation: autoChatluna.conversation,
+    conversationRuntime: {
+      compressConversation: async (conversation, force) => {
+        offCalls.push({ conversation, force })
+        return { compressed: true }
+      },
+    },
+  }
+  apply(makeCtx(logs, undefined, offChatluna), {
+    enabled: true, warnMiB: 1024, errorMiB: 1024, abortMiB: 1,
+    abortEnabled: false, autoCompress: false, logEveryRequest: false, onlyChat: true,
+    breakdownTop: 3, cooldownSeconds: 0, imageMode: 'inline', imageFormatMode: 'off',
+  })
+  await req.post('chat/completions', autoBody, {})
+  await wait()
+  assert.strictEqual(offCalls.length, 0, '默认关闭时不应压缩')
+  console.log('case9 autoCompress off by default OK')
+
+  // 无法识别会话 ID 时只告警一次，不猜会话
+  logs.length = 0
+  apply(makeCtx(logs, undefined, offChatluna), {
+    enabled: true, warnMiB: 1024, errorMiB: 1024, abortMiB: 1,
+    abortEnabled: false, autoCompress: true, logEveryRequest: false, onlyChat: true,
+    breakdownTop: 3, cooldownSeconds: 0, imageMode: 'inline', imageFormatMode: 'off',
+  })
+  await req.post('chat/completions', bodyWith(1, 1 * MiB), {})
+  await wait()
+  assert.ok(
+    logs.some(([level, text]) => level === 'warn' && text.includes('无法识别当前会话 ID')),
+    '缺少会话 ID 时应告警',
+  )
+  assert.strictEqual(offCalls.length, 0, '不应猜测会话')
+  console.log('case10 autoCompress without conversation id OK')
+
+  // onlyChat=false 时，自动压缩仍只对对话请求生效
+  logs.length = 0
+  const beforeNonChat = offCalls.length
+  apply(makeCtx(logs, undefined, offChatluna), {
+    enabled: true, warnMiB: 1024, errorMiB: 1024, abortMiB: 1,
+    abortEnabled: false, autoCompress: true, logEveryRequest: false, onlyChat: false,
+    breakdownTop: 3, cooldownSeconds: 0, imageMode: 'inline', imageFormatMode: 'off',
+  })
+  await req.post('embeddings', autoBody, {})
+  await wait()
+  assert.strictEqual(offCalls.length, beforeNonChat, '非对话请求不应触发自动压缩')
+  console.log('case11 autoCompress chat-only guard OK')
 
   const last = getLastEstimate()
   const stats = getStats()
