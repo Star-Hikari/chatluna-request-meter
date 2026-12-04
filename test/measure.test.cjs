@@ -85,4 +85,54 @@ const resp = estimateBody(responsesBody)
 assert.strictEqual(resp.inlineImages, 1, 'Responses input_image 应被识别')
 assert.ok(resp.inlineImageBytes > 3000, 'Responses 图片体积应计入')
 
+// Gemini generateContent 的 inline_data / inlineData
+const geminiBody = {
+  contents: [
+    {
+      role: 'user',
+      parts: [
+        { text: '看看这张图' },
+        { inline_data: { mime_type: 'image/jpeg', data: 'A'.repeat(3000) } },
+        { file_data: { mime_type: 'application/pdf', file_uri: 'https://generativelanguage.googleapis.com/v1beta/files/abc' } },
+      ],
+    },
+  ],
+  generationConfig: { temperature: 0.2 },
+}
+const gemini = estimateBody(geminiBody)
+assert.strictEqual(gemini.inlineImages, 1, 'Gemini inline_data 应被识别')
+assert.ok(gemini.inlineImageBytes > 3000, 'Gemini 内联图片体积应计入')
+assert.strictEqual(gemini.fileRefs, 1, 'Gemini file_data 应计为文件引用')
+
+const geminiCamel = estimateBody({
+  contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'B'.repeat(2000) } }] }],
+})
+assert.strictEqual(geminiCamel.inlineImages, 1, 'Gemini inlineData 应被识别')
+assert.ok(geminiCamel.inlineImageBytes > 2000, 'Gemini camelCase 图片体积应计入')
+
+// Claude 的 image/source.base64
+const claudeBody = {
+  model: 'claude-3',
+  messages: [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: '看图' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'C'.repeat(2500) } },
+      ],
+    },
+  ],
+}
+const claude = estimateBody(claudeBody)
+assert.strictEqual(claude.inlineImages, 1, 'Claude image source 应被识别')
+assert.ok(claude.inlineImageBytes > 2500, 'Claude 图片体积应计入')
+
+// Ollama 的 messages[].images
+const ollama = estimateBody({
+  model: 'llama3',
+  messages: [{ role: 'user', content: '看图', images: ['D'.repeat(2200)] }],
+})
+assert.strictEqual(ollama.inlineImages, 1, 'Ollama images 应被识别')
+assert.ok(ollama.inlineImageBytes > 2200, 'Ollama 图片体积应计入')
+
 console.log('OK: 全部断言通过')

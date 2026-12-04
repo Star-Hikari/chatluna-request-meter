@@ -1,6 +1,6 @@
 # koishi-plugin-chatluna-request-meter
 
-观测 ChatLuna 每次模型请求的**请求体字节数**，在接近供应商上限时告警，实现了适配器不再以base64内联图片发送请求，支持改为公网链接或Files API方式上传图片；可选在请求体达到 `abortMiB` 的 80% 时自动压缩当前会话（默认关）。
+观测 ChatLuna 每次模型请求的**请求体字节数**，在接近供应商上限时告警，实现了适配器不再以base64内联图片发送请求，支持改为公网链接或Files API方式上传图片；可选在请求体达到 `abortMiB` 的 80% 时自动压缩当前会话（默认关）。覆盖 OpenAI 风格 `post`、Claude/Ollama 路径，以及 Gemini/Dify/Spark 的自定义 fetch 出口。
 
 ## 为什么需要它
 
@@ -8,7 +8,7 @@ ChatLuna 会把历史里的图片转成 base64 并**每轮重发**，而图片�
 （`getMessageContent` 只拼 text 块），所以 token 一直"正常"，请求体却可能已经接近供应商上限
 （DeepSeek 为 48 MiB）。等撞到 413 时，重试会把同一个超大请求反复发出去。
 
-本插件挂在 `ModelRequester.prototype.post` 上——这是所有适配器（DeepSeek / 千问 / OpenAI 等）的唯一出口，因此**一处生效、全平台通用**。
+本插件挂在两个出口上：`ModelRequester.prototype.post`（DeepSeek / 千问 / OpenAI 等）和 Gemini 适配器的 `ChatLunaPlugin.fetch`（`:generateContent` / `:streamGenerateContent`），因此**一处配置、覆盖两类请求结构**。
 
 ## 安装
 
@@ -30,7 +30,7 @@ yarn add koishi-plugin-chatluna-request-meter
 | `abortEnabled` | `false` | 超限直接拦截，避免重试风暴 |
 | `autoCompress` | `false` | 请求体达到 `abortMiB` 的 80% 时自动压缩当前会话（本次响应后执行） |
 | `logEveryRequest` | `false` | 每次请求打 debug 日志 |
-| `onlyChat` | `true` | 只观测 chat/completions 与 responses |
+| `onlyChat` | `true` | 只观测对话类请求（OpenAI/Gemini/Claude/Ollama/Dify/Spark） |
 | `breakdownTop` | `3` | 日志里列出最大的前 N 张图片 |
 | `cooldownSeconds` | `30` | 同级别告警去重冷却 |
 
@@ -143,9 +143,45 @@ filesUploadConcurrency: 4
 
 ## 注意
 
-- 本插件通过 monkey-patch 修改 `ModelRequester.prototype.post`；若 ChatLuna 升级后该方法签名变化，
-  插件会记录警告并跳过统计，不影响正常对话。
+- 本插件通过 monkey-patch 修改 `ModelRequester.prototype.post` 与 `ChatLunaPlugin.fetch`；若 ChatLuna
+  升级后方法签名变化，插件会记录警告并跳过统计，不影响正常对话。
 - 外链模式下 body 很小是预期行为，不代表服务端不会因为下载图片而变慢或失败。
+
+## 适配器覆盖
+
+| 适配器 | 请求出口 | 覆盖 |
+|---|---|---|
+| DeepSeek / Qwen / OpenAI / OpenAI-Like / Azure OpenAI / Hunyuan / Doubao / Wenxin / Zhipu | `ModelRequester.post` | ✅ |
+| Claude | `ModelRequester.post`（`/messages`） | ✅ |
+| Ollama | `ModelRequester.post`（`/api/chat`） | ✅ |
+| Gemini | `ChatLunaPlugin.fetch`（`generateContent`） | ✅ |
+| Dify | `ChatLunaPlugin.fetch`（`/chat-messages`） | ✅ |
+| Spark | `ChatLunaPlugin.fetch`（`spark-api-open.../chat/completions`） | ✅ |
+
+Claude/Ollama 走原 `ModelRequester.post`，只是 URL 不是 `chat/completions`；本插件已把
+`/messages` 与 `/api/chat` 纳入匹配。Claude 的 `image/source.base64` 和 Ollama 的
+`messages[].images` 也会计入图片体积。
+
+## 自定义出口（Gemini / Dify / Spark）
+
+Gemini、Dify、Spark 不走 `ModelRequester.prototype.post`，而是各自 `_post` 后直接调用
+`ChatLunaPlugin.fetch`。本插件在 fetch 出口识别：
+
+- Gemini：`:generateContent` / `:streamGenerateContent`；
+- Dify：`/chat-messages`；
+- Spark：`spark-api-open.xf-yun.com` 下的 chat completions。
+
+行为：
+
+- 解析 JSON 请求体后复用同一套体积估算、`warnMiB` / `errorMiB` 告警和 `abortEnabled` 拦截；
+- 默认 `onlyChat: true` 也会覆盖上述出口；
+- 能识别 Gemini 的 `contents[].parts[].inline_data` / `inlineData`、`file_data`；
+- **不会改写**这些请求体；Gemini File API 上传、`imageMode: files/offload`、图片格式兼容和
+  `autoCompress` 目前仍只适用于原 OpenAI 结构请求。
+
+> 对中转站：观测发生在 `fetch` 真正发出之前，所以中转站是否支持 File API 不影响体积观测；
+> 只要适配器最终请求的 URL 能匹配上述路径即可。若中转站把 Gemini 暴露成 OpenAI
+> `/chat/completions`，则走原来的 `ModelRequester.post` 探测点。
 
 ## 自动压缩（请求体达到 80%）
 
@@ -210,6 +246,24 @@ chatluna.compressall [instruction:text] [-a|--all]
 > 同一时间只允许一个批量压缩任务运行。
 
 ## 更新日志
+
+### 1.4.0
+
+**修复：Gemini 请求无法被观测 + 官方适配器覆盖补齐**
+
+- 起因：Gemini 适配器使用 `GeminiRequester._post` → `ChatLunaPlugin.fetch`，不走
+  `ModelRequester.post`；此前只挂后者，Gemini 请求完全没有日志。
+- 新增 `ChatLunaPlugin.fetch` 探测点，解析 JSON 请求体后复用现有的体积估算、
+  `warnMiB` / `errorMiB` 告警和 `abortEnabled` 拦截；现已覆盖 Gemini `generateContent`、
+  Dify `/chat-messages`、Spark `spark-api-open.../chat/completions`。
+- `CHAT_URL` 增加 `generateContent`、`chat-messages`、`/messages`、`api/chat`，默认
+  `onlyChat: true` 也能匹配 Claude `/messages` 与 Ollama `/api/chat`。
+- 估算器支持 Gemini `contents[].parts[].inline_data` / `inlineData`、Claude
+  `image/source.base64` 与 Ollama `messages[].images`，图片张数与体积可正常统计。
+- 只观测/拦截，不改写这些请求体；Gemini/Dify/Spark 的 File API 上传、`imageMode`、
+  `imageFormatMode` 与 `autoCompress` 仍未接入。
+- 新增 `test/gemini-observe.test.cjs`（含 Dify/Spark），扩展 `test/measure.test.cjs`
+  与 `test/meter.test.cjs` 覆盖 Gemini/Claude/Ollama 字段和 URL。
 
 ### 1.3.0
 

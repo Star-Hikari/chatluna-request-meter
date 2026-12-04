@@ -255,6 +255,45 @@ const MiB = 1024 * 1024
   assert.strictEqual(offCalls.length, beforeNonChat, '非对话请求不应触发自动压缩')
   console.log('case11 autoCompress chat-only guard OK')
 
+  // Claude：/v1/messages 在 onlyChat=true 下也应观测
+  apply(makeCtx(logs, undefined, offChatluna), {
+    enabled: true, warnMiB: 1, errorMiB: 1024, abortMiB: 1024,
+    abortEnabled: false, autoCompress: false, logEveryRequest: false, onlyChat: true,
+    breakdownTop: 3, cooldownSeconds: 0, imageMode: 'inline', imageFormatMode: 'off',
+  })
+  logs.length = 0
+  calls.length = 0
+  const claudeBody = {
+    model: 'claude-3',
+    max_tokens: 100,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'C'.repeat(2 * MiB) }] }],
+  }
+  await req.post('messages', claudeBody, {})
+  assert.strictEqual(calls.length, 1, 'Claude 请求应发出')
+  assert.ok(
+    logs.some(([level, text]) => level === 'warn' && text.includes('model claude-3')),
+    'Claude URL 应被 onlyChat 匹配',
+  )
+  console.log('case12 Claude /messages URL OK')
+
+  // Ollama：/api/chat 在 onlyChat=true 下也应观测
+  logs.length = 0
+  calls.length = 0
+  const ollamaBody = {
+    model: 'llama3',
+    messages: [
+      { role: 'user', content: 'O'.repeat(2 * MiB), images: ['A'.repeat(100 * 1024)] },
+    ],
+  }
+  await req.post('http://127.0.0.1:11434/api/chat', ollamaBody, {})
+  assert.strictEqual(calls.length, 1, 'Ollama 请求应发出')
+  assert.ok(
+    logs.some(([level, text]) => level === 'warn' && text.includes('model llama3')),
+    'Ollama URL 应被 onlyChat 匹配',
+  )
+  assert.strictEqual(getLastEstimate().inlineImages, 1, 'Ollama images 应被统计')
+  console.log('case13 Ollama /api/chat URL OK')
+
   const last = getLastEstimate()
   const stats = getStats()
   assert.ok(last && last.bytes > 0)

@@ -126,7 +126,7 @@ export const Config = Schema.intersect([
   Schema.object({
     onlyChat: Schema.boolean()
       .default(true)
-      .description('只处理 chat/completions 与 responses，忽略其它请求。'),
+      .description('只处理对话类请求（OpenAI/Gemini/Claude/Ollama/Dify/Spark）。'),
     logEveryRequest: Schema.boolean()
       .default(false)
       .description('每次请求都打 debug 日志（排查时打开）。'),
@@ -262,8 +262,13 @@ export const Config = Schema.intersect([
   ]),
 ]) as Schema<Config>
 
-const CHAT_URL = /chat\/completions|responses/i
+const CHAT_URL =
+  /chat\/completions|chat-messages|responses|generateContent|(?:^|\/)messages(?:[/?#]|$)|api\/chat/i
+const GEMINI_CHAT_URL = /:(?:stream)?generateContent/i
+const DIFY_CHAT_URL = /\/chat-messages(?:[/?#]|$)/i
+const SPARK_CHAT_URL = /spark-api-open\.xf-yun\.com\/.*chat\/completions/i
 const PATCH_KEY = Symbol.for('chatluna.request-meter.patched')
+const FETCH_PATCH_KEY = Symbol.for('chatluna.request-meter.fetch-patched')
 const MODEL_CONTEXT_PATCH_KEY = Symbol.for('chatluna.request-meter.model-context')
 const FILES_MAX_BYTES = 64 * 1024 * 1024
 
@@ -374,11 +379,11 @@ function cooldownPass(lastAt: number, lastBytes: number, bytes: number, seconds:
   return false
 }
 
-function report(url: string, data: any, estimate: BodyEstimate) {
+function report(url: string, data: any, estimate: BodyEstimate, modelOverride?: string) {
   const config = state.config!
   const logger = state.logger
   const mib = 1024 * 1024
-  const model = typeof data?.model === 'string' ? data.model : undefined
+  const model = modelOverride ?? (typeof data?.model === 'string' ? data.model : undefined)
   const top = describeImages(estimate, config.breakdownTop)
   const line = `${summarize(estimate)}${model ? `, model ${model}` : ''}${top ? `, top ${top}` : ''}`
 
@@ -430,6 +435,88 @@ function createAbortError(estimate: BodyEstimate, config: Config): Error {
         `请压缩/清理图片，或调高 abortMiB 并关闭拦截。`,
     ),
   )
+}
+
+function requestUrlOf(info: any): string {
+  if (typeof info === 'string') return info
+  if (info != null && typeof info.url === 'string') return info.url
+  return String(info ?? '')
+}
+
+function geminiModelFromUrl(url: string): string | undefined {
+  const match = /\/models\/([^/:?]+):(?:stream)?generateContent/i.exec(url)
+  if (!match) return undefined
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
+}
+
+function parseJsonBody(body: any): any | null {
+  if (typeof body !== 'string' || body.length === 0) return null
+  try {
+    const data = JSON.parse(body)
+    return data != null && typeof data === 'object' ? data : null
+  } catch {
+    return null
+  }
+}
+
+function isBypassChatUrl(url: string): boolean {
+  return GEMINI_CHAT_URL.test(url) || DIFY_CHAT_URL.test(url) || SPARK_CHAT_URL.test(url)
+}
+
+/**
+ * 部分官方适配器不使用 ModelRequester.post，而是自己 `_post` 后直接调用
+ * ChatLunaPlugin.fetch：Gemini（generateContent）、Dify（chat-messages）、
+ * Spark（spark-api-open）。这里解析已序列化的 JSON body，复用体积估算与阈值告警。
+ */
+export function observeBypassBody(url: string, body: any): BodyEstimate | null {
+  if (!isBypassChatUrl(String(url)) || !shouldMeasure(url)) return null
+  const estimate = estimateBody(body)
+  report(url, body, estimate, geminiModelFromUrl(String(url)))
+  return estimate
+}
+
+/** 兼容上一版的导出名 */
+export function observeGeminiBody(url: string, body: any): BodyEstimate | null {
+  return observeBypassBody(url, body)
+}
+
+function installFetchProbe(logger: any): boolean {
+  try {
+    const { ChatLunaPlugin } = require('koishi-plugin-chatluna/services/chat')
+    const proto = ChatLunaPlugin?.prototype
+    if (!proto || typeof proto.fetch !== 'function') {
+      logger.warn('[request-meter] 未找到 ChatLunaPlugin.fetch，自定义出口请求仍无法观测')
+      return false
+    }
+    if (proto[FETCH_PATCH_KEY]) return true
+
+    const original = proto.fetch
+    proto.fetch = function patchedFetch(this: any, info: any, init: any, proxy?: string) {
+      const url = requestUrlOf(info)
+      if (shouldMeasure(url) && isBypassChatUrl(url)) {
+        const body = parseJsonBody(init?.body)
+        if (body != null) {
+          try {
+            observeBypassBody(url, body)
+          } catch (error) {
+            if (error && (error as any).name === 'ChatLunaError') throw error
+            state.logger.warn('[request-meter] 自定义出口体积估算失败，已跳过：', error)
+          }
+        }
+      }
+      return original.call(this, info, init, proxy)
+    }
+    proto[FETCH_PATCH_KEY] = original
+    logger.info('[request-meter] 已挂载 fetch 观测点（Gemini/Dify/Spark）')
+    return true
+  } catch (error) {
+    logger.warn('[request-meter] 挂载 fetch 观测点失败，自定义出口请求仍无法观测：', error)
+    return false
+  }
 }
 
 function modelAllowed(model: unknown, platforms: string[]): boolean {
@@ -790,6 +877,7 @@ export function apply(ctx: Context, config: Config) {
     : null
   state.autoCompressor = autoCompressor
   if (autoCompressor) installModelContextProbe(logger)
+  installFetchProbe(logger)
 
   // 默认先给内存映射，数据库可用时再覆盖
   if (!state.filesStore) {

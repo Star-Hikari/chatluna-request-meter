@@ -100,13 +100,45 @@ function isFilePart(part: any): boolean {
   )
 }
 
+function geminiInlineOf(part: any): any {
+  return part?.inline_data ?? part?.inlineData
+}
+
+function isGeminiInlinePart(part: any): boolean {
+  const inline = geminiInlineOf(part)
+  return inline != null && typeof inline === 'object' && typeof inline.data === 'string'
+}
+
+function geminiFileOf(part: any): any {
+  return part?.file_data ?? part?.fileData
+}
+
+function isGeminiFilePart(part: any): boolean {
+  return geminiFileOf(part) != null && typeof geminiFileOf(part) === 'object'
+}
+
+function isAnthropicImagePart(part: any): boolean {
+  return (
+    part != null &&
+    typeof part === 'object' &&
+    part.type === 'image' &&
+    part.source?.type === 'base64' &&
+    typeof part.source.data === 'string'
+  )
+}
+
+function contentPartsOf(message: any): any[] {
+  if (Array.isArray(message?.content)) return message.content
+  // Gemini generateContent 使用 contents[].parts[]，不是 OpenAI 的 messages[].content[]
+  if (Array.isArray(message?.parts)) return message.parts
+  return []
+}
+
 function collectImages(list: unknown): ImageHit[] {
   if (!Array.isArray(list)) return []
   const hits: ImageHit[] = []
   list.forEach((message: any, index) => {
-    const content = message?.content
-    if (!Array.isArray(content)) return
-    for (const part of content) {
+    for (const part of contentPartsOf(message)) {
       if (isImagePart(part)) {
         const url = imageUrlOf(part)
         if (url == null) continue
@@ -119,6 +151,33 @@ function collectImages(list: unknown): ImageHit[] {
           bytes: estimateStringBytes(url),
           url: remote ? url : undefined,
         })
+      } else if (isGeminiInlinePart(part)) {
+        const inline = geminiInlineOf(part)
+        hits.push({
+          index,
+          role: message.role,
+          name: message.name,
+          kind: 'inline',
+          bytes: estimateStringBytes(inline.data),
+        })
+      } else if (isGeminiFilePart(part)) {
+        const file = geminiFileOf(part)
+        const uri = file.file_uri ?? file.fileUri
+        hits.push({
+          index,
+          role: message.role,
+          name: message.name,
+          kind: 'file',
+          bytes: typeof uri === 'string' ? estimateStringBytes(uri) : 64,
+        })
+      } else if (isAnthropicImagePart(part)) {
+        hits.push({
+          index,
+          role: message.role,
+          name: message.name,
+          kind: 'inline',
+          bytes: estimateStringBytes(part.source.data),
+        })
       } else if (isFilePart(part)) {
         const id = part?.file_id ?? part?.file?.file_id
         hits.push({
@@ -130,13 +189,33 @@ function collectImages(list: unknown): ImageHit[] {
         })
       }
     }
+
+    // Ollama 把图片放在 messages[].images（纯 base64 字符串数组）
+    if (Array.isArray(message?.images)) {
+      for (const image of message.images) {
+        if (typeof image !== 'string' || image.length === 0) continue
+        hits.push({
+          index,
+          role: message.role,
+          name: message.name,
+          kind: 'inline',
+          bytes: estimateStringBytes(image),
+        })
+      }
+    }
   })
   return hits
 }
 
 export function estimateBody(data: any): BodyEstimate {
   const bytes = estimateValueBytes(data)
-  const list = Array.isArray(data?.messages) ? data.messages : Array.isArray(data?.input) ? data.input : []
+  const list = Array.isArray(data?.messages)
+    ? data.messages
+    : Array.isArray(data?.input)
+      ? data.input
+      : Array.isArray(data?.contents)
+        ? data.contents
+        : []
   const images = collectImages(list).sort((a, b) => b.bytes - a.bytes)
 
   let inlineImageBytes = 0
